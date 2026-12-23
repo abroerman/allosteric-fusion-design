@@ -1,23 +1,9 @@
-# Automated Facilitated-Dissociation Fusion Design Pipeline (v4, RFD4-Proteina)
+# Automated Allosteric Fusion Design Pipeline
 
-A drop-in, binder-agnostic pipeline built on **RFD4-Proteina** that takes any `(Binder + Target)` complex and an effector-gated conformational switch (defaults to **AS1**, calibrated against the experimentally validated **AS117** fusion) and automatically generates **rigid, mechanically coupled, single-domain facilitated-dissociation hosts** — with **zero secondary-structure / CATH prespecification** and **zero ProteinMPNN redesign**.
+A drop-in, binder-agnostic pipeline built on **RFD4-Proteina** that takes any `(Binder + Target)` complex and an effector-gated conformational switch (defaults to **AS1**, calibrated against the experimentally validated **AS117** fusion) and automatically generates **rigid, mechanically coupled, single-domain proteins** which allosterically couple target and effector binding through a state-dependent clash.
 
----
-
-## What's New in Pipeline v4 (AS117-Calibrated `BB+CB` Clash Overhaul + `fp32` SE(3))
-
-Direct geometric calibration of **`AS117`** (aligning `AS117_H_1.pdb` and `LHD101An1_R92V_V118Q_TH_1.pdb` at the Binder, `RMSD = 0.48 Å`) showed that v3's all-heavy State-X cutoff held the Target **2–4.5 Å too far away** from State-X Switch (`Xmin_BBCB = 4.26–7.00 Å`, median `Y_BBCB = 118` = **45% of `AS117`**), whereas `AS117` itself allows distal sidechains to overlap in rigid State-X overlay (`29` heavy `< 2.5 Å`, `min BB+CB = 0.92 Å`, `5` `BB+CB < 2.5 Å`) and relax cleanly to `0` clashes (`min BB+CB = 2.52 Å`) in `AS117_TH_1.pdb`, enabling a **2.2× deeper State-Y steric clash (`Y_BBCB = 262`, `15` Target residues, `Y_BB = 183`)**.
-
-Pipeline v4 upgrades every stage to **`BB+CB` (`N, CA, C, O, CB`) clash physics** while preserving v3's basin-clustered docking, empirical funnel, and unconfounded AF2 Model 1 IG stress test:
-
-1. **AS117-Calibrated `BB+CB`-Only Clash Geometry Across All Stages (`dock_seam.py`, `state_y_clash_guidance.py`, `se3_dock_refiner.py`, `state_y_clash_v4_bbcb.yaml`):**
-   - **Stage-1 Seam Docking (`8,000` Hopf-Fibonacci SO(3), up to `90` pre-refinement basins):** Measures State-X Switch–Target, Switch–Binder, and effector-cleft clearances strictly on **`BB+CB` (`N, CA, C, O, CB`)** atoms (`X_BBCB < 2.0 Å == 0`, `<= 4` grazing pairs `< 2.5 Å`, `cleft >= 5.0 Å`), ignoring distal sidechains that relax away on Target binding. Balances `y_score` right above `AS117` depth (`Y_BBCB` cap `305`, `Yres` cap `17`) so Stage-1 docks hit `Y_BBCB = 250–350` without sacrificing Binder-seam fusionability (`bnCov`, `cosB1`, `cosH4`, `pHel = 3`).
-   - **Stage-2 Differentiable Target Repulsion (`d_target_clear = 4.6 Å` on `BB+CB`):** Prevents Fusion tokens from clashing with Target backbone/Cβ without artificially pushing the Fusion away from Target sidechains.
-2. **Exact `fp32` 6-DOF SE(3) Rigid-Body Co-Refinement (`se3_dock_refiner.py`):**
-   - Wraps all Lie-algebra `se(3)` / Rodrigues updates in `torch.amp.autocast(enabled=False)` (eliminating `bfloat16` `2^-8` rotation quantization that previously stalled rotations `< 2.5°`), unlocking smooth **`48/48` non-zero `fp32` rotations (`3.6°–7.0°`, `acc/rej = 11/0`)** with **`0.000 Å` internal Switch distortion**.
-   - Preserves ≥92% of Stage-1 State-Y `BB+CB` clash depth (`y_bb_floor = min(255, 0.92 * y_bb_0)`) while pulling `Y_BBCB` up toward `280` along the State-X `BB+CB` boundary.
-3. **Default Stage-5 Unconfounded AF2 Model 1 IG (`model_1_ptm` + `initial_guess`) Mechanical Stress Test (`--run-strain`):**
-   - Keeps **`100%` (17/17)** of tested `TH` complexes cleanly in State X (eliminating AF3's spontaneous State-Y `TH` confound), reproduces `AS117` (`8.1°` vs published `8.0°`), empirically proves tight `BB+CB` State-X designs (`Xmin_BBCB = 1.48–3.22 Å`) bind Target cleanly in State X (`TH rSwX = 0.18–0.39 Å`), and filters out fusions that buckle under full `AS117`-scale strain (`49.5°–54.4°`).
+This an automated version of the design pipeline described in
+Broerman, A.J., Pollmann, C., Zhao, Y. et al. Design of facilitated dissociation enables timing of cytokine signalling. Nature 647, 528–535 (2025). https://doi.org/10.1038/s41586-025-09549-z
 
 ---
 
