@@ -1,0 +1,100 @@
+# Pipeline v2 (default): Broad 18-res Binder burial + Exact 6-DOF SE(3) rigid-body Switch co-refinement (moving_crd).
+# Both Switch and Binder remain in C_CRD (zero internal denoising). During t in [0.08, 0.65], Switch smoothly
+# translates and rotates strictly as a rigid body along tangential se(3) packing gradients on the hard
+# clash-feasible manifold (State-Y BB clash >= 45, State-X Switch-Target >= 2.6 A, Switch-Binder >= 2.8 A,
+# effector cleft >= 5.0 A), then locks cleanly for t in (0.65, 1.0] so sidechains/H-bonds crystallize.
+# Note: All PDB paths are overridden at runtime by fd_pipeline/cli.py.
+metrics:
+  state_y_clash:
+    _target_: rfproteina.metrics.custom_metrics.se3_dock_refiner.SE3DockRefiningGuidanceMetric
+    switch_x_pdb: /path/to/AS1_switch_X.pdb
+    switch_y_pdb: /path/to/AS1_switch_Y.pdb
+    switch_chain: A
+    effector_chain: B
+    anchor_res_ids: [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+    moving_res_range: [1, 80]
+    min_dist_from_x_ang: 4.0
+    mutable_face_res_ids: [82, 86, 89, 93, 101, 102, 105, 106, 109, 112, 113]
+    n_switch_residues: 115
+    d_cleft: 5.5
+    d_pack: 10.0
+    tau_pack: 1.5
+    target_sw_face_nb: 10.0
+    target_mincut: 220.0
+    target_normcut: 0.18
+    mincut_tau: 12.0
+    target_fiedler: 0.17
+    d_bridge: 12.0
+    bridge_top_k: 10
+    target_bridge_topk: 75.0
+    bn_non_if_cutoff: 6.5
+    bn_patch_top_k: 18
+    target_bn_patch_nb: 9.5
+    binder_target_pdbs: []
+    d_target_clear: 5.8
+    penalize_effector_clash: true
+    se3_mode: moving_crd
+    se3_t_start: 0.08
+    se3_t_end: 0.65
+    se3_grad_lr_trans: 0.45
+    se3_grad_lr_rot_deg: 2.0
+    se3_max_step_trans_A: 0.55
+    se3_max_step_rot_deg: 2.5
+    se3_max_total_trans_A: 6.0
+    se3_max_total_rot_deg: 25.0
+    se3_min_y_bb: 45
+    se3_cleft_min_A: 5.0
+    se3_x_tg_min_A: 2.6
+    se3_x_bn_min_A: 2.8
+    se3_w_junc: 0.40
+
+terms:
+  state_y_clash.cleft_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.06
+      t_start: 0.00
+      t_end: 0.65
+  state_y_clash.target_x_repulsion_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.04
+      t_start: 0.00
+      t_end: 0.85
+  state_y_clash.mincut_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.65
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.fiedler_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.65
+      t_start: 0.08
+      t_end: 0.72
+  state_y_clash.sw_face_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.60
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.bn_patch_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.75
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.bridge_core_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.25
+      t_start: 0.10
+      t_end: 0.68

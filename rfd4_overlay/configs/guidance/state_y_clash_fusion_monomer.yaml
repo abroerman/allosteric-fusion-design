@@ -1,0 +1,87 @@
+# Portable guidance config for Monomer-Host Stage-2 inpainting of facilitated-dissociation fusions.
+# Both Switch (1..N_sw-1) and Binder (2..N_bn) are pinned in global C_CRD=0; Chain B (Target)
+# is omitted from RFD4 tokens to prevent target symmetry copying and fusion-target sticking.
+# Target heavy atoms are Kabsch-aligned onto the pinned Binder inside the metric to enforce
+# State-X steric clearance (d(FUS_CA, Target_heavy) >= d_target_clear).
+#
+# Paths marked ??? are supplied at runtime by `run_pipeline.py` (or via Hydra CLI overrides).
+metrics:
+  state_y_clash:
+    _target_: rfproteina.metrics.custom_metrics.state_y_clash_guidance.StateYClashGuidanceMetric
+    switch_x_pdb: ???
+    switch_y_pdb: ???
+    switch_chain: A
+    effector_chain: B
+    anchor_res_ids: [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+    moving_res_range: [1, 80]
+    min_dist_from_x_ang: 4.0
+    mutable_face_res_ids: [82, 86, 89, 93, 101, 102, 105, 106, 109, 112, 113]
+    n_switch_residues: 115
+    d_cleft: 5.5
+    d_pack: 10.0
+    tau_pack: 1.5
+    target_sw_face_nb: 9.0
+    target_mincut: 185.0
+    target_normcut: 0.16
+    mincut_tau: 12.0
+    target_fiedler: 0.15
+    d_bridge: 12.0
+    bridge_top_k: 8
+    target_bridge_topk: 65.0
+    bn_non_if_cutoff: 6.5
+    bn_patch_top_k: 10
+    target_bn_patch_nb: 8.5
+    binder_target_pdbs: []
+    d_target_clear: 5.8
+    penalize_effector_clash: true
+
+terms:
+  state_y_clash.cleft_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.06
+      t_start: 0.00
+      t_end: 0.65
+  state_y_clash.target_x_repulsion_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.04
+      t_start: 0.00
+      t_end: 0.85
+  state_y_clash.mincut_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.55
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.fiedler_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.60
+      t_start: 0.08
+      t_end: 0.72
+  state_y_clash.sw_face_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.55
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.bn_patch_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.55
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.bridge_core_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.20
+      t_start: 0.10
+      t_end: 0.68

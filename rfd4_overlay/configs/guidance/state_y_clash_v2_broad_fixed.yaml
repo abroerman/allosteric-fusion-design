@@ -1,0 +1,83 @@
+# Pipeline v2-A (broad_fixed): Expanded 18-res Binder C_RAS: BURIED + boosted binder-patch & min-cut guidance
+# on fixed Stage-1 seam-aligned docks (no SE(3) Switch movement; zero upstream RFD4 hook needed).
+# Note: All PDB paths are overridden at runtime by fd_pipeline/cli.py.
+metrics:
+  state_y_clash:
+    _target_: rfproteina.metrics.custom_metrics.state_y_clash_guidance.StateYClashGuidanceMetric
+    switch_x_pdb: /path/to/AS1_switch_X.pdb
+    switch_y_pdb: /path/to/AS1_switch_Y.pdb
+    switch_chain: A
+    effector_chain: B
+    anchor_res_ids: [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+    moving_res_range: [1, 80]
+    min_dist_from_x_ang: 4.0
+    mutable_face_res_ids: [82, 86, 89, 93, 101, 102, 105, 106, 109, 112, 113]
+    n_switch_residues: 115
+    d_cleft: 5.5
+    d_pack: 10.0
+    tau_pack: 1.5
+    target_sw_face_nb: 10.0
+    target_mincut: 220.0
+    target_normcut: 0.18
+    mincut_tau: 12.0
+    target_fiedler: 0.17
+    d_bridge: 12.0
+    bridge_top_k: 10
+    target_bridge_topk: 75.0
+    bn_non_if_cutoff: 6.5
+    bn_patch_top_k: 18
+    target_bn_patch_nb: 9.5
+    binder_target_pdbs: []
+    d_target_clear: 5.8
+    penalize_effector_clash: true
+
+terms:
+  state_y_clash.cleft_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.06
+      t_start: 0.00
+      t_end: 0.65
+  state_y_clash.target_x_repulsion_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.04
+      t_start: 0.00
+      t_end: 0.85
+  state_y_clash.mincut_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.65
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.fiedler_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.65
+      t_start: 0.08
+      t_end: 0.72
+  state_y_clash.sw_face_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.60
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.bn_patch_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.75
+      t_start: 0.05
+      t_end: 0.72
+  state_y_clash.bridge_core_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.25
+      t_start: 0.10
+      t_end: 0.68
