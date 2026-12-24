@@ -1,0 +1,54 @@
+# Pipeline v5 (Stage-2.5 Decoupled Partial Diffusion for Direct De Novo Switch-Fused Binders):
+# Starts fp32 SE(3) Switch co-refinement at t = 0.60 -> 0.85 to deepen State-Y clash (Y_bbcb >= 220)
+# while preserving the AF3-validated B_new binding fold and concentrating sequence optimization on
+# focused hotspots (e.g. PTM / phosphate H-bond maximization).
+metrics:
+  direct_switch_binder:
+    _target_: rfproteina.metrics.custom_metrics.direct_binder_se3_guidance.DirectSwitchBinderSE3Guidance
+    switch_x_pdb: /path/to/AS1_switch_X.pdb
+    switch_y_pdb: /path/to/AS1_switch_Y.pdb
+    target_cif: /path/to/target.cif
+    switch_chain: A
+    effector_chain: B
+    anchor_res_ids: [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+    mutable_face_res_ids: [82, 86, 89, 93, 101, 102, 105, 106, 109, 112, 113]
+    moving_res_range: [1, 80]
+    n_switch_residues: 115
+    target_keep_spec: null
+    target_free_spec: null
+    target_clash_spec: null
+    target_anchor_chain: null
+    d_cleft: 5.2
+    d_pack: 10.0
+    tau_pack: 1.5
+    target_sw_face_nb: 8.5
+    target_mincut: 150.0
+    target_normcut: 0.14
+    mincut_tau: 12.0
+    target_fiedler: 0.13
+    direct_sw_bn_max_dist: 9.5
+    direct_sw_bn_k: 6
+    se3_t_start: 0.60
+    se3_t_end: 0.85
+    se3_grad_lr_trans: 0.35
+    se3_grad_lr_rot_deg: 1.0
+    se3_max_step_trans_A: 0.40
+    se3_max_step_rot_deg: 1.4
+    se3_max_total_trans_A: 4.5
+    se3_max_total_rot_deg: 16.0
+    se3_min_y_bbcb: 220
+    se3_cleft_min_A: 5.2
+    se3_x_tg_min_A: 2.2
+    se3_max_x_bbcb_25: 4
+    se3_w_deep_y: 0.65
+    se3_w_junc: 0.40
+    penalize_effector_clash: true
+
+terms:
+  direct_switch_binder.cleft_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.025
+      t_start: 0.60
+      t_end: 0.85

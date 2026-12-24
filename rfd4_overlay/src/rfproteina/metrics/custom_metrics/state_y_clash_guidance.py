@@ -1,4 +1,4 @@
-"""Differentiable metric guidance for facilitated-dissociation switch-binder fusions.
+"""Differentiable metric guidance for allosteric switch-binder fusions.
 
 Supports BOTH coordinate-frame modes automatically (detected from C_CRDGRP):
   - Mode A (recommended in v3): (Binder + Target) pinned in global C_CRD (group 0),

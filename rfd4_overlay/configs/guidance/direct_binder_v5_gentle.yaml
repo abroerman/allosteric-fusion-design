@@ -1,0 +1,75 @@
+# Pipeline v5 (Direct De Novo Switch-Fused Binder Mode): Gentle early-only B_new coupling (t <= 0.40)
+# + exact fp32 6-DOF SE(3) Switch glide along the State-Y clash / State-X clearance manifold (t in [0.12, 0.65]).
+# Leaves t > 0.40 binding-pocket and sequence denoising 100% undistorted while preventing hinge necking!
+# Note: All PDB/CIF paths and target specs are overridden at runtime by fd_pipeline/cli.py.
+metrics:
+  direct_switch_binder:
+    _target_: rfproteina.metrics.custom_metrics.direct_binder_se3_guidance.DirectSwitchBinderSE3Guidance
+    switch_x_pdb: /path/to/AS1_switch_X.pdb
+    switch_y_pdb: /path/to/AS1_switch_Y.pdb
+    target_cif: /path/to/target.cif
+    switch_chain: A
+    effector_chain: B
+    anchor_res_ids: [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+    mutable_face_res_ids: [82, 86, 89, 93, 101, 102, 105, 106, 109, 112, 113]
+    moving_res_range: [1, 80]
+    n_switch_residues: 115
+    target_keep_spec: null
+    target_free_spec: null
+    target_clash_spec: null
+    target_anchor_chain: null
+    d_cleft: 5.2
+    d_pack: 10.0
+    tau_pack: 1.5
+    target_sw_face_nb: 8.5
+    target_mincut: 145.0
+    target_normcut: 0.14
+    mincut_tau: 12.0
+    target_fiedler: 0.12
+    direct_sw_bn_max_dist: 9.5
+    direct_sw_bn_k: 6
+    se3_t_start: 0.12
+    se3_t_end: 0.65
+    se3_grad_lr_trans: 0.40
+    se3_grad_lr_rot_deg: 1.2
+    se3_max_step_trans_A: 0.50
+    se3_max_step_rot_deg: 1.8
+    se3_max_total_trans_A: 6.5
+    se3_max_total_rot_deg: 26.0
+    se3_min_y_bbcb: 180
+    se3_cleft_min_A: 5.2
+    se3_x_tg_min_A: 2.2
+    se3_max_x_bbcb_25: 4
+    se3_w_deep_y: 0.45
+    se3_w_junc: 0.40
+    penalize_effector_clash: true
+
+terms:
+  direct_switch_binder.cleft_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.025
+      t_start: 0.00
+      t_end: 0.50
+  direct_switch_binder.sw_face_burial_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.035
+      t_start: 0.05
+      t_end: 0.40
+  direct_switch_binder.mincut_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.045
+      t_start: 0.05
+      t_end: 0.40
+  direct_switch_binder.fiedler_loss:
+    bb_ca:
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.040
+      t_start: 0.05
+      t_end: 0.40

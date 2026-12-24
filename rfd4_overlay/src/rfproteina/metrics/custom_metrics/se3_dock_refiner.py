@@ -3,7 +3,7 @@
 Subclasses StateYClashGuidanceMetric so all continuous-core + target steric repulsion terms
 remain active on the Fusion residues, while adding exact 6-DOF SE(3) rigid-body translation &
 rotation of the Switch domain (1..N_sw-1) — with ZERO internal coordinate denoising — projected
-at every step onto the clash-feasible facilitated-dissociation manifold:
+at every step onto the clash-feasible manifold:
   - State-Y backbone-backbone clash Ybb >= min_y_bb (AS117-calibrated, default 35)
   - State-X Switch-Target heavy clash == 0 (< 2.6 A)
   - State-X Switch-Binder heavy clash == 0 (< 2.8 A)

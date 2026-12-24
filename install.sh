@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Installer for the Facilitated-Dissociation RFD4-Proteina Fusion Pipeline (v4).
+# Installer for the Allosteric Fusion RFD4-Proteina Design Pipeline (v5: Fusion + Direct De Novo Binder).
 #
 # Usage:
 #   ./install.sh /path/to/RFD4-Proteina [--skip-test]
 #
 # What it does:
 #   1. Verifies the target directory is a valid RFD4-Proteina clone.
-#   2. Copies custom differentiable guidance metrics (`state_y_clash_guidance.py`, `se3_dock_refiner.py`)
-#      and v1/v2 guidance Hydra configs into RFD4-Proteina.
+#   2. Copies custom differentiable guidance metrics (`state_y_clash_guidance.py`, `se3_dock_refiner.py`,
+#      `direct_binder_se3_guidance.py`) and v1/v2/v4/v5 guidance Hydra configs into RFD4-Proteina.
 #   3. Idempotently wires the opt-in `pre_simulation`/`post_step` hooks into `guidance_model.py` and
 #      `product_space_flow_matcher.py` (needed for v2 SE(3) rigid-body dock+fusion co-refinement;
 #      100% backward-compatible no-op for all standard metrics).
@@ -33,7 +33,7 @@ if [[ ! -d "$RFD4_REPO/src/rfproteina" || ! -d "$RFD4_REPO/configs/guidance" ]];
   exit 1
 fi
 
-echo "=== Installing Facilitated-Dissociation RFD4-Proteina v4 (BB+CB + fp32 SE(3)) overlay into: $RFD4_REPO ==="
+echo "=== Installing Allosteric Fusion RFD4-Proteina Design Pipeline 0.5.0 (Fusion + Direct De Novo Binder SE(3)) overlay into: $RFD4_REPO ==="
 
 mkdir -p "$RFD4_REPO/src/rfproteina/metrics/custom_metrics"
 cp -v "$SCRIPT_DIR/rfd4_overlay/src/rfproteina/metrics/custom_metrics/__init__.py" \
@@ -42,13 +42,17 @@ cp -v "$SCRIPT_DIR/rfd4_overlay/src/rfproteina/metrics/custom_metrics/state_y_cl
       "$RFD4_REPO/src/rfproteina/metrics/custom_metrics/state_y_clash_guidance.py"
 cp -v "$SCRIPT_DIR/rfd4_overlay/src/rfproteina/metrics/custom_metrics/se3_dock_refiner.py" \
       "$RFD4_REPO/src/rfproteina/metrics/custom_metrics/se3_dock_refiner.py"
+cp -v "$SCRIPT_DIR/rfd4_overlay/src/rfproteina/metrics/custom_metrics/direct_binder_se3_guidance.py" \
+      "$RFD4_REPO/src/rfproteina/metrics/custom_metrics/direct_binder_se3_guidance.py"
 
 for cfg in \
   state_y_clash_fusion_monomer.yaml \
   state_y_clash_fusion_only.yaml \
   state_y_clash_v2_broad_fixed.yaml \
   state_y_clash_v2_moving_crd.yaml \
-  state_y_clash_v4_bbcb.yaml; do
+  state_y_clash_v4_bbcb.yaml \
+  direct_binder_v5_gentle.yaml \
+  direct_binder_v5_pd.yaml; do
   cp -v "$SCRIPT_DIR/rfd4_overlay/configs/guidance/$cfg" \
         "$RFD4_REPO/configs/guidance/$cfg"
 done
@@ -68,19 +72,21 @@ echo "=== Wiring opt-in SE(3) pre_simulation / post_step hooks (idempotent) ==="
 import torch, numpy, scipy, biotite
 import rfproteina.metrics.custom_metrics.state_y_clash_guidance as m1
 import rfproteina.metrics.custom_metrics.se3_dock_refiner as m2
+import rfproteina.metrics.custom_metrics.direct_binder_se3_guidance as m3
 from rfproteina.guidance.guidance_model import GuidanceModel
 assert hasattr(GuidanceModel, 'pre_simulation') and hasattr(GuidanceModel, 'post_step')
-print('[OK] Imported torch, numpy, scipy, biotite, StateYClashGuidanceMetric, SE3DockRefiningGuidanceMetric, and SE(3) hooks.')
+print('[OK] Imported torch, numpy, scipy, biotite, v4 & v5 guidance metrics, and SE(3) hooks.')
 "
 
 if [[ "$SKIP_TEST" != "--skip-test" ]]; then
-  echo "=== Running monomer-host + SE(3) moving_crd unit tests ==="
+  echo "=== Running v4 fusion + v5 direct de novo binder SE(3) unit tests ==="
   RFD4_REPO="$RFD4_REPO" "$PY_BIN" "$SCRIPT_DIR/tests/test_guidance_unit.py"
 fi
 
 echo ""
-echo "=== Pipeline v4 installation complete! ==="
+echo "=== Pipeline 0.5.0 installation complete! ==="
 echo "Export RFD4_REPO='$RFD4_REPO' (or pass --rfd4-repo) and run:"
-echo "  $PY_BIN $SCRIPT_DIR/run_pipeline.py --binder-target /path/to/binder_target.pdb --name my_binder --out-dir ./out --dock-mode wide --run-af2"
-echo "  # Or for maximum yield (Stage-1.5 empirical dockability funnel + Stage-5 AF2 Model 1 IG THE stress test):"
-echo "  $PY_BIN $SCRIPT_DIR/run_pipeline.py --binder-target /path/to/binder_target.pdb --name my_binder --out-dir ./out --dock-mode funnel --run-af2 --run-strain"
+echo "  # Mode 1 (v4 Fusion onto existing binder):"
+echo "  $PY_BIN $SCRIPT_DIR/run_pipeline.py --design-mode fusion --binder-target /path/to/binder_target.pdb --name my_binder --out-dir ./out --dock-mode funnel --run-af2 --run-strain"
+echo "  # Mode 2 (v5 Direct De Novo Switch-Fused Binder + Stage-2.5 Partial Diffusion):"
+echo "  $PY_BIN $SCRIPT_DIR/run_pipeline.py --design-mode denovo_binder --target /path/to/target.cif --hotspots C:38,C:41,C:81,C:84,C:85 --pd-hotspots C:81,C:84,C:85 --run-partial-diffusion --run-af2 --name my_target_switch --out-dir ./out"

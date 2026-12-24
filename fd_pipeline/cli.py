@@ -1,4 +1,4 @@
-"""One-command CLI for automated facilitated-dissociation fusion design with RFD4-Proteina (Pipeline v4)."""
+"""One-command CLI for automated allosteric fusion design (Pipeline v5)."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,20 @@ from pathlib import Path
 from .af2_strain import analyze_af2_strain, prepare_af2_strain_manifest, run_af2_strain_predictions
 from .af2_validate import prepare_af2_manifest, run_af2_predictions, score_af2_outputs
 from .af3_strain import analyze_af3_strain, prepare_af3_strain_manifest, run_af3_strain_predictions
+from .direct_binder import (
+    build_denovo_annotated_cifs,
+    build_partial_diffusion_cifs,
+    dock_switch_for_denovo_binder,
+    load_canonical_target_biotite,
+    load_target_clouds,
+)
+from .direct_eval import (
+    export_state_y_overlay,
+    rank_direct_docks_empirically,
+    run_direct_af2_rigidity,
+    run_direct_af3_eval,
+    run_direct_counterscreen,
+)
 from .dock_seam import (
     compress_ranges,
     compute_broad_binder_wall,
@@ -284,18 +298,420 @@ def _run_rfd4_stage2(
     subprocess.run(cmd, cwd=str(rfd4_repo), check=True)
 
 
+def _hydra_str(val: str | None) -> str:
+    if val is None or val == "":
+        return "null"
+    return f'"{val}"'
+
+
+def _run_rfd4_direct_stage(
+    rfd4_bin: str,
+    rfd4_repo: Path,
+    inputs_yaml: Path,
+    gen_dir: Path,
+    num_replicates: int,
+    seed: int,
+    args: argparse.Namespace,
+    sw: dict,
+    anchor_res: list[int],
+    mutable_res: list[int],
+    moving_range: tuple[int, int],
+    eff_chain: str | None,
+    partial_diffusion: bool = False,
+) -> None:
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    anc_list = "[" + ",".join(str(r) for r in anchor_res) + "]"
+    mut_list = "[" + ",".join(str(r) for r in mutable_res) + "]"
+    mov_list = f"[{moving_range[0]},{moving_range[1]}]"
+
+    guid_name = "direct_binder_v5_pd" if partial_diffusion else "direct_binder_v5_gentle"
+    cmd = [
+        rfd4_bin,
+        f"inputs={inputs_yaml}",
+        f"out_dir={gen_dir}",
+        f"num_replicates={num_replicates}",
+        "batch_size=1",
+        f"recycle_strategy={args.recycle_strategy}",
+        f"+guidance={guid_name}",
+        f"guidance.metrics.direct_switch_binder.switch_x_pdb={args.switch_x.resolve()}",
+        f"guidance.metrics.direct_switch_binder.switch_y_pdb={args.switch_y.resolve()}",
+        f"guidance.metrics.direct_switch_binder.target_cif={args.target.resolve()}",
+        f"guidance.metrics.direct_switch_binder.switch_chain={args.switch_chain}",
+        f"guidance.metrics.direct_switch_binder.effector_chain={'null' if eff_chain is None else eff_chain}",
+        f"guidance.metrics.direct_switch_binder.n_switch_residues={sw['n_switch']}",
+        f"guidance.metrics.direct_switch_binder.anchor_res_ids={anc_list}",
+        f"guidance.metrics.direct_switch_binder.mutable_face_res_ids={mut_list}",
+        f"guidance.metrics.direct_switch_binder.moving_res_range={mov_list}",
+        f"guidance.metrics.direct_switch_binder.target_keep_spec={_hydra_str(args.target_keep)}",
+        f"guidance.metrics.direct_switch_binder.target_free_spec={_hydra_str(args.target_free_res)}",
+        f"guidance.metrics.direct_switch_binder.target_clash_spec={_hydra_str(args.target_clash_spec)}",
+        f"guidance.metrics.direct_switch_binder.penalize_effector_clash={'true' if args.penalize_effector_clash else 'false'}",
+        f"guidance.metrics.direct_switch_binder.se3_min_y_bbcb={args.se3_min_y_bbcb}",
+        f"guidance.metrics.direct_switch_binder.se3_x_tg_min_A={args.se3_x_tg_min}",
+        "~metrics",
+        "compile_lengths=null",
+        "compress_outputs=false",
+        "prevalidate_inputs=true",
+        f"seed={seed}",
+    ]
+    if partial_diffusion:
+        cmd.extend([
+            f"partial_t_backbone={args.pd_t_bb}",
+            f"partial_t_latent={args.pd_t_ll}",
+            f"guidance.metrics.direct_switch_binder.se3_t_start={args.pd_t_bb}",
+        ])
+    else:
+        cmd.extend([
+            f"guidance.metrics.direct_switch_binder.se3_t_start={args.se3_t_start}",
+            f"guidance.metrics.direct_switch_binder.se3_t_end={args.se3_t_end}",
+        ])
+
+    print(f"  CMD: {' '.join(cmd)}\n", flush=True)
+    subprocess.run(cmd, cwd=str(rfd4_repo), check=True)
+
+
+def _parse_counterscreen_arg(raw_items: list[str] | None) -> list[tuple[str, Path, str | None]]:
+    """Parse --counterscreen-states items of form 'name=/path/to/target.cif' or 'name=/path/to/target.cif|A:803-850,C:1-171'."""
+    out: list[tuple[str, Path, str | None]] = []
+    for item in raw_items or []:
+        if "=" not in item:
+            raise ValueError(f"Expected 'state_name=/path/to/target.cif[|keep_spec]', got '{item}'")
+        name, rest = item.split("=", 1)
+        if "|" in rest:
+            p_str, keep = rest.split("|", 1)
+            out.append((name.strip(), Path(p_str.strip()).resolve(), keep.strip() or None))
+        else:
+            out.append((name.strip(), Path(rest.strip()).resolve(), None))
+    return out
+
+
+def _run_denovo_binder_pipeline(
+    args: argparse.Namespace,
+    out_dir: Path,
+    sw: dict,
+    anchor_res: list[int],
+    mutable_res: list[int],
+    moving_range: tuple[int, int],
+    eff_chain: str | None,
+) -> None:
+    """Pipeline v5 direct de novo switch-fused binder generation workflow (Stages 1 -> 1.5 -> 2 -> 2.5 PD -> 3 AF3/CS -> 4 AF2)."""
+    if args.target is None:
+        raise ValueError("--design-mode denovo_binder requires --target /path/to/target.cif|pdb")
+
+    n_docks = args.n_docks if args.n_docks is not None else (3 if args.dock_mode == "top3" else 12)
+    if args.num_replicates is not None:
+        num_reps = args.num_replicates
+    elif args.dock_mode == "wide":
+        num_reps = 4
+    elif args.dock_mode == "funnel":
+        num_reps = args.funnel_reps
+    else:
+        num_reps = 8
+
+    binder_lengths = args.binder_lengths or ["105-130"]
+
+    print(
+        f"[STAGE 0: v5 DENOVO BINDER] Target={args.target} | Switch={sw['n_switch']} aa "
+        f"| dock_mode={args.dock_mode} n_docks={n_docks} binder_lengths={binder_lengths} "
+        f"| hotspots={args.hotspots} free_res={args.target_free_res} clash_spec={args.target_clash_spec}"
+    )
+    canon_aa = load_canonical_target_biotite(args.target, target_keep_spec=args.target_keep)
+    tg_clouds = load_target_clouds(
+        canon_aa=canon_aa,
+        target_free_spec=args.target_free_res,
+        target_clash_spec=args.target_clash_spec,
+        hotspot_spec=args.hotspots,
+    )
+
+    print(
+        f"\n[STAGE 1: v5 DIRECT DOCK] Docking Switch against {'seed binder(s)' if args.seed_binders else 'bare target+hotspots'} "
+        f"({args.dock_rotations} SO(3), {args.dock_workers} workers -> top {n_docks} diverse poses)..."
+    )
+    docks = dock_switch_for_denovo_binder(
+        sys_name=args.name,
+        canon_aa=canon_aa,
+        tg_clouds=tg_clouds,
+        sw=sw,
+        out_dir=out_dir,
+        seed_binders=args.seed_binders,
+        seed_binder_chain=args.seed_binder_chain,
+        n_top=n_docks,
+        n_rotations=args.dock_rotations,
+        n_workers=args.dock_workers,
+        seed=args.seed + 735,
+    )
+
+    inputs_yaml, coi_chain = build_denovo_annotated_cifs(
+        sys_name=args.name,
+        target_path=args.target,
+        switch_x_pdb=args.switch_x,
+        switch_chain=args.switch_chain,
+        sw=sw,
+        docks=docks,
+        binder_lengths=binder_lengths,
+        out_dir=out_dir / "stage1_inputs",
+        target_keep_spec=args.target_keep,
+        target_free_spec=args.target_free_res,
+        hotspot_spec=args.hotspots,
+        hb_acceptor_spec=args.hb_acceptors,
+        hb_donor_spec=args.hb_donors,
+        target_buried_spec=args.target_buried,
+        dianionic_phos=args.dianionic_phos,
+        switch_face_rasa_mode=args.switch_face_rasa_mode,
+        no_cys=args.no_cys,
+    )
+
+    if args.stage1_only:
+        print(f"[DONE] --stage1-only set; validated direct de novo CIFs written -> {inputs_yaml}")
+        return
+
+    rfd4_repo = args.rfd4_repo.resolve()
+    rfd4_bin = shutil.which("rfd4-generate") or str(rfd4_repo / ".venv/bin/rfd4-generate")
+    if not Path(rfd4_bin).exists():
+        raise FileNotFoundError(
+            f"Could not find rfd4-generate at '{rfd4_bin}'. Activate RFD4-Proteina's venv or pass --rfd4-repo /path/to/RFD4-Proteina."
+        )
+
+    # Optional Stage-1.5 Empirical Dockability Probe (AF3-ranked!)
+    stage2_yaml = inputs_yaml
+    stage2_seed = args.seed
+    if args.dock_mode == "funnel":
+        probe_dir = out_dir / "stage1_5_probe"
+        print(f"\n[STAGE 1.5] Probing all {len(docks)} Switch docks ({args.funnel_probe_reps} reps/spec) + AF3 ranking...")
+        _run_rfd4_direct_stage(
+            rfd4_bin=rfd4_bin,
+            rfd4_repo=rfd4_repo,
+            inputs_yaml=inputs_yaml,
+            gen_dir=probe_dir / "gen",
+            num_replicates=args.funnel_probe_reps,
+            seed=args.seed,
+            args=args,
+            sw=sw,
+            anchor_res=anchor_res,
+            mutable_res=mutable_res,
+            moving_range=moving_range,
+            eff_chain=eff_chain,
+            partial_diffusion=False,
+        )
+        probe_eval_csv = run_direct_af3_eval(
+            samples_dir=probe_dir / "gen" / "inference_samples",
+            out_dir=probe_dir / "af3_eval",
+            coi_chain=coi_chain,
+            sw=sw,
+            anchor_res_ids=anchor_res,
+            mutable_face_res_ids=mutable_res,
+            rfd4_repo=rfd4_repo,
+            target_free_spec=args.target_free_res,
+            target_clash_spec=args.target_clash_spec,
+            af3_sif=args.af3_sif,
+            af3_weights_dir=args.af3_weights_dir,
+            skip_af3=args.skip_af3,
+        )
+        promoted_docks, dock_ranking = rank_direct_docks_empirically(
+            docks=docks,
+            eval_csv=probe_eval_csv,
+            promote_k=min(args.funnel_promote, len(docks)),
+        )
+        (out_dir / "stage1_5_dock_ranking.json").write_text(json.dumps(dock_ranking, indent=2) + "\n")
+        print(f"[STAGE 1.5] Promoted top {len(promoted_docks)} docks: {[d['dock_id'] for d in promoted_docks]}", flush=True)
+        stage2_yaml, _ = build_denovo_annotated_cifs(
+            sys_name=args.name,
+            target_path=args.target,
+            switch_x_pdb=args.switch_x,
+            switch_chain=args.switch_chain,
+            sw=sw,
+            docks=promoted_docks,
+            binder_lengths=binder_lengths,
+            out_dir=out_dir / "stage2_inputs",
+            target_keep_spec=args.target_keep,
+            target_free_spec=args.target_free_res,
+            hotspot_spec=args.hotspots,
+            hb_acceptor_spec=args.hb_acceptors,
+            hb_donor_spec=args.hb_donors,
+            target_buried_spec=args.target_buried,
+            dianionic_phos=args.dianionic_phos,
+            switch_face_rasa_mode=args.switch_face_rasa_mode,
+            no_cys=args.no_cys,
+        )
+        stage2_seed = args.seed + 100
+
+    # Stage 2: Deep Direct De Novo Generation
+    gen_dir = out_dir / "stage2_gen"
+    print(f"\n[STAGE 2] Launching RFD4-Proteina Direct De Novo Switch-Fused Binder generation ({num_reps} reps/spec)...")
+    _run_rfd4_direct_stage(
+        rfd4_bin=rfd4_bin,
+        rfd4_repo=rfd4_repo,
+        inputs_yaml=stage2_yaml,
+        gen_dir=gen_dir,
+        num_replicates=num_reps,
+        seed=stage2_seed,
+        args=args,
+        sw=sw,
+        anchor_res=anchor_res,
+        mutable_res=mutable_res,
+        moving_range=moving_range,
+        eff_chain=eff_chain,
+        partial_diffusion=False,
+    )
+
+    # Stage 3: Target-Only-Templated AF3 Refolding + Stage-3 Clash + PTM H-Bond Evaluation
+    print("\n[STAGE 3] Evaluating generated de novo switch-binders (target-only-templated AF3 + clash + H-bonds)...")
+    final_eval_csv = run_direct_af3_eval(
+        samples_dir=gen_dir / "inference_samples",
+        out_dir=out_dir / "stage2_af3_eval",
+        coi_chain=coi_chain,
+        sw=sw,
+        anchor_res_ids=anchor_res,
+        mutable_face_res_ids=mutable_res,
+        rfd4_repo=rfd4_repo,
+        target_free_spec=args.target_free_res,
+        target_clash_spec=args.target_clash_spec,
+        af3_sif=args.af3_sif,
+        af3_weights_dir=args.af3_weights_dir,
+        skip_af3=args.skip_af3,
+    )
+
+    # Optional Stage 2.5: Decoupled Partial Diffusion Refinement (two-stage hotspot tightening!)
+    if args.run_partial_diffusion:
+        if args.skip_af3:
+            raise RuntimeError("--run-partial-diffusion requires AF3 refolding (cannot combine with --skip-af3).")
+        s2_rows = [r for r in csv.DictReader(final_eval_csv.open()) if r.get("af3_refolded_cif")]
+        pd_parents = s2_rows[: args.pd_top_n]
+        if not pd_parents:
+            raise RuntimeError("No AF3-refolded Stage-2 hits available for Stage-2.5 partial diffusion.")
+        pd_dir = out_dir / "stage2_5_pd"
+        pd_hotspots = args.pd_hotspots if args.pd_hotspots is not None else args.hotspots
+        print(
+            f"\n[STAGE 2.5: PARTIAL DIFFUSION] Refining top {len(pd_parents)} Stage-2 hits "
+            f"(pt=({args.pd_t_bb},{args.pd_t_ll}), hotspots={pd_hotspots}, {args.pd_replicates} reps/parent)..."
+        )
+        pd_yaml = build_partial_diffusion_cifs(
+            parents=pd_parents,
+            coi_chain=coi_chain,
+            n_switch=sw["n_switch"],
+            sw=sw,
+            out_dir=pd_dir,
+            target_free_spec=args.target_free_res,
+            pd_hotspot_spec=pd_hotspots,
+            hb_acceptor_spec=args.hb_acceptors,
+            hb_donor_spec=args.hb_donors,
+            target_buried_spec=args.target_buried,
+            dianionic_phos=args.dianionic_phos,
+            switch_face_rasa_mode=args.switch_face_rasa_mode,
+            no_cys=args.no_cys,
+        )
+        _run_rfd4_direct_stage(
+            rfd4_bin=rfd4_bin,
+            rfd4_repo=rfd4_repo,
+            inputs_yaml=pd_yaml,
+            gen_dir=pd_dir / "gen",
+            num_replicates=args.pd_replicates,
+            seed=args.seed + 250,
+            args=args,
+            sw=sw,
+            anchor_res=anchor_res,
+            mutable_res=mutable_res,
+            moving_range=moving_range,
+            eff_chain=eff_chain,
+            partial_diffusion=True,
+        )
+        final_eval_csv = run_direct_af3_eval(
+            samples_dir=pd_dir / "gen" / "inference_samples",
+            out_dir=pd_dir / "af3_eval",
+            coi_chain=coi_chain,
+            sw=sw,
+            anchor_res_ids=anchor_res,
+            mutable_face_res_ids=mutable_res,
+            rfd4_repo=rfd4_repo,
+            target_free_spec=args.target_free_res,
+            target_clash_spec=args.target_clash_spec,
+            af3_sif=args.af3_sif,
+            af3_weights_dir=args.af3_weights_dir,
+            skip_af3=False,
+        )
+
+    # Optional Multi-State AF3 Counter-Screen
+    cs_states = _parse_counterscreen_arg(args.counterscreen_states)
+    if cs_states or args.include_apo:
+        if args.skip_af3:
+            raise RuntimeError("Counter-screening requires AF3 (cannot combine with --skip-af3).")
+        print(f"\n[STAGE 3B: COUNTER-SCREEN] Screening top {args.cs_top_n} hits across {[s[0] for s in cs_states]} (apo={args.include_apo})...")
+        run_direct_counterscreen(
+            eval_csv=final_eval_csv,
+            out_dir=out_dir / "counterscreen_af3",
+            coi_chain=coi_chain,
+            sw=sw,
+            anchor_res_ids=anchor_res,
+            mutable_face_res_ids=mutable_res,
+            rfd4_repo=rfd4_repo,
+            state_specs=cs_states,
+            include_apo=args.include_apo,
+            target_free_spec=args.target_free_res,
+            target_clash_spec=args.target_clash_spec,
+            top_n=args.cs_top_n,
+            af3_sif=args.af3_sif,
+            af3_weights_dir=args.af3_weights_dir,
+        )
+
+    # Optional Stage-4 Untemplated AF2 Monomer Rigidity
+    if args.run_af2:
+        print(f"\n[STAGE 4: AF2 RIGIDITY] Running untemplated AF2 monomer rigidity on top {args.af2_top_n} designs...")
+        run_direct_af2_rigidity(
+            eval_csv=final_eval_csv,
+            af2_dir=out_dir / "af2_rigidity",
+            coi_chain=coi_chain,
+            sw=sw,
+            switch_y_pdb=args.switch_y,
+            switch_chain=args.switch_chain,
+            anchor_res_ids=anchor_res,
+            rfd4_repo=rfd4_repo,
+            top_n=args.af2_top_n,
+            af2_sif=args.af2_sif,
+            af2_model_dir=args.af2_model_dir,
+        )
+
+    # Export PyMOL/ChimeraX State-Y clash overlay CIFs for top hits
+    overlay_dir = out_dir / "stateY_overlays"
+    top_rows = [r for r in csv.DictReader(final_eval_csv.open()) if r.get("af3_refolded_cif")][:12]
+    for r in top_rows:
+        export_state_y_overlay(
+            holo_cif=Path(r["af3_refolded_cif"]),
+            switch_y_pdb=args.switch_y,
+            coi_chain=coi_chain,
+            switch_chain=args.switch_chain,
+            effector_chain=eff_chain,
+            anchor_res_ids=anchor_res,
+            out_overlay_cif=overlay_dir / f"{r['design']}_stateY_clash_overlay.cif",
+        )
+    if top_rows:
+        print(f"[OVERLAYS] Exported {len(top_rows)} State-Y clash overlay CIFs -> {overlay_dir}", flush=True)
+    print(f"\n[DONE: Pipeline v5 denovo_binder] All outputs saved to {out_dir}")
+
+
 def main(argv: list[str] | None = None) -> None:
     pkg_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(
         description=(
-            "Automated facilitated-dissociation fusion design pipeline v4 "
-            "(AS117-Calibrated BB+CB Stage-1 Dense Basin-Clustered Seam Docking -> Optional Stage-1.5 Empirical Dockability Funnel "
-            "-> Stage-2 Monomer-Host RFD4-Proteina with fp32 6-DOF SE(3) Dock+Fusion Co-Refinement "
-            "-> Stage-3 Eval -> Stage-4 AF2 Monomer -> Optional Stage-5 AF2 Model 1 IG Strained Ternary THE Stress Test)"
+            "Automated allosteric fusion design pipeline 0.5.0: "
+            "supports BOTH '--design-mode fusion' (v4: fuse Switch onto a pre-existing binder) AND "
+            "'--design-mode denovo_binder' (v5: generate a brand-new de novo binder directly off Switch's C-terminus "
+            "along the SE(3) State-Y clash manifold, with optional Stage-2.5 partial diffusion, target-only-templated "
+            "AF3 refolding, multi-state counter-screening, and untemplated AF2 monomer rigidity)."
         )
     )
-    ap.add_argument("--binder-target", type=Path, required=True, help="Input (Binder + Target) PDB/CIF")
-    ap.add_argument("--name", type=str, required=True, help="Short identifier for this run/binder (e.g. lhd101)")
+    ap.add_argument(
+        "--design-mode",
+        choices=["fusion", "denovo_binder"],
+        default="fusion",
+        help=(
+            "Design architecture: 'fusion' (v4 default: fuse Switch onto an existing Binder+Target complex) or "
+            "'denovo_binder' (v5: co-generate a brand-new de novo binder directly fused to Switch's C-terminus "
+            "along the State-Y clash SE(3) manifold)."
+        ),
+    )
+    ap.add_argument("--binder-target", type=Path, default=None, help="Input (Binder + Target) PDB/CIF (required in --design-mode fusion)")
+    ap.add_argument("--target", type=Path, default=None, help="Target PDB/CIF for --design-mode denovo_binder (single- or multi-chain, canonical or PTM/ligand)")
+    ap.add_argument("--name", type=str, required=True, help="Short identifier for this run (e.g. lhd101 or as0_phospho_myl12b)")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory")
     ap.add_argument("--rfd4-repo", type=Path, default=Path(os.environ.get("RFD4_REPO", ".")), help="Path to RFD4-Proteina repository (or set $RFD4_REPO)")
 
@@ -393,11 +809,70 @@ def main(argv: list[str] | None = None) -> None:
     # Legacy AF3 aliases (retained for backward compatibility)
     ap.add_argument("--run-af3-strain", action="store_true", help="Alias for --run-strain --strain-engine af3")
     ap.add_argument("--af3-top-n", type=int, default=None, help="Alias for --strain-top-n")
-    ap.add_argument("--af3-sif", type=Path, default=None, help="Path to AF3 Apptainer .sif (only used with --strain-engine af3)")
-    ap.add_argument("--af3-weights-dir", type=Path, default=None, help="Path to AF3 weights dir (only used with --strain-engine af3)")
+    ap.add_argument("--af3-sif", type=Path, default=None, help="Path to AF3 Apptainer .sif (used with --strain-engine af3 or --design-mode denovo_binder)")
+    ap.add_argument("--af3-weights-dir", type=Path, default=None, help="Path to AF3 weights dir (used with --strain-engine af3 or --design-mode denovo_binder)")
+
+    # Pipeline v5 Direct De Novo Binder Generation flags (--design-mode denovo_binder)
+    v5_grp = ap.add_argument_group("Pipeline v5 Direct De Novo Binder Mode (--design-mode denovo_binder)")
+    v5_grp.add_argument("--seed-binders", type=Path, nargs="+", default=None, help="Optional prior (Binder+Target) PDB/CIFs for seed-guided Stage-1 Switch docking (omit for target-only docking)")
+    v5_grp.add_argument("--seed-binder-chain", type=str, default=None, help="Chain ID of seed binder in --seed-binders (auto-detected if omitted)")
+    v5_grp.add_argument("--target-keep", type=str, default=None, help="Optional target trim spec, e.g. 'A:827-874,C:1-171,D:1'")
+    v5_grp.add_argument("--target-free-res", type=str, default=None, help="Optional flexible target residues with C_CRD=False, C_SEQ=True (e.g. 'C:1-25' for disordered loops/phosphopeptides)")
+    v5_grp.add_argument("--target-clash-spec", type=str, default=None, help="Optional subset of rigid target for State-Y clash ONLY (e.g. 'C:26-171'); State-X still clears full rigid target")
+    v5_grp.add_argument("--hotspots", type=str, default=None, help="Stage-1/2 target hotspot spec (e.g. 'C:18,C:19,C:22,C:47,C:82' or 'C:18:P+O1P+O2P+O3P')")
+    v5_grp.add_argument("--hb-acceptors", type=str, default=None, help="Optional target H-bond acceptor spec for C_HB (e.g. 'C:18,C:19' -> terminal phosphate O1P/O2P/O3P)")
+    v5_grp.add_argument("--hb-donors", type=str, default=None, help="Optional target H-bond donor spec for C_HB")
+    v5_grp.add_argument("--target-buried", type=str, default=None, help="Optional target C_RAS:BURIED spec (e.g. 'C:18,C:19')")
+    v5_grp.add_argument("--dianionic-phos", action=argparse.BooleanOptionalAction, default=True, help="Set physiological pH 7.4 dianion formal charges (O2P/O3P=-1) on SEP/TPO/PTR (default: True)")
+    v5_grp.add_argument("--switch-face-rasa-mode", choices=["light5_ca", "full_bb", "none"], default="light5_ca", help="Switch attachment-face C_RAS:BURIED mode in denovo_binder (default: light5_ca)")
+    v5_grp.add_argument("--binder-lengths", nargs="+", default=["105-130"], help="De novo C-terminal binder length brackets (default: 105-130)")
+    v5_grp.add_argument("--no-cys", action=argparse.BooleanOptionalAction, default=True, help="Forbid Cys (C_SEQ_PROB_CYS=0.0) in B_new & Switch mutable face (default: True)")
+    v5_grp.add_argument("--skip-af3", action="store_true", help="Skip AF3 refolding in denovo_binder mode (run backbone/clash/H-bond scoring only)")
+    v5_grp.add_argument("--run-partial-diffusion", action="store_true", help="Run Stage-2.5 decoupled partial diffusion on top AF3-refolded Stage-2 hits")
+    v5_grp.add_argument("--pd-hotspots", type=str, default=None, help="Focused hotspots for Stage-2.5 partial diffusion (e.g. tighten 'C:18,19,22,47,82' -> 'C:18,C:19,C:22')")
+    v5_grp.add_argument("--pd-top-n", type=int, default=6, help="Number of top Stage-2 AF3 hits refined in Stage-2.5 partial diffusion (default: 6)")
+    v5_grp.add_argument("--pd-replicates", type=int, default=16, help="Replicates per parent in Stage-2.5 partial diffusion (default: 16)")
+    v5_grp.add_argument("--pd-t-bb", type=float, default=0.62, help="Decoupled partial_t_backbone for Stage-2.5 PD (default: 0.62)")
+    v5_grp.add_argument("--pd-t-ll", type=float, default=0.22, help="Decoupled partial_t_latent for Stage-2.5 PD (default: 0.22)")
+    v5_grp.add_argument("--counterscreen-states", nargs="+", default=None, help="Multi-state AF3 counter-screen targets: 'name=/path/target.cif[|keep_spec]' ...")
+    v5_grp.add_argument("--include-apo", action="store_true", help="Include untemplated apo monomer refold in counter-screen")
+    v5_grp.add_argument("--cs-top-n", type=int, default=16, help="Number of top designs to counter-screen (default: 16)")
     args = ap.parse_args(argv)
 
-    # Resolve mode-aware defaults
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eff_chain = None if args.effector_chain.lower() in ("none", "", "null") else args.effector_chain
+    anchor_res = parse_res_spec(args.anchor_res)
+    mutable_res = parse_res_spec(args.switch_mutable)
+    mov_parts = args.moving_range.split("-")
+    moving_range = (int(mov_parts[0]), int(mov_parts[1]))
+
+    if args.design_mode == "denovo_binder":
+        sw = load_switch_data(
+            switch_x_pdb=args.switch_x,
+            switch_y_pdb=args.switch_y,
+            anchor_res_ids=anchor_res,
+            mutable_face_res_ids=mutable_res,
+            moving_res_range=moving_range,
+            switch_chain=args.switch_chain,
+            effector_chain=eff_chain,
+            penalize_effector_clash=args.penalize_effector_clash,
+        )
+        _run_denovo_binder_pipeline(
+            args=args,
+            out_dir=out_dir,
+            sw=sw,
+            anchor_res=anchor_res,
+            mutable_res=mutable_res,
+            moving_range=moving_range,
+            eff_chain=eff_chain,
+        )
+        return
+
+    if args.binder_target is None:
+        raise ValueError("--design-mode fusion requires --binder-target /path/to/binder_target.pdb|cif")
+
+    # Resolve mode-aware defaults (fusion v4)
     n_docks = args.n_docks if args.n_docks is not None else (3 if args.dock_mode == "top3" else 12)
     if args.num_replicates is not None:
         num_reps = args.num_replicates
@@ -407,14 +882,6 @@ def main(argv: list[str] | None = None) -> None:
         num_reps = args.funnel_reps
     else:
         num_reps = 4
-
-    out_dir = args.out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    eff_chain = None if args.effector_chain.lower() in ("none", "", "null") else args.effector_chain
-    anchor_res = parse_res_spec(args.anchor_res)
-    mutable_res = parse_res_spec(args.switch_mutable)
-    mov_parts = args.moving_range.split("-")
-    moving_range = (int(mov_parts[0]), int(mov_parts[1]))
 
     print(
         f"[STAGE 0] Preparing complex '{args.name}' from {args.binder_target} "

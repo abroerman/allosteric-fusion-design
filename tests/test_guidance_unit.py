@@ -23,6 +23,9 @@ if (RFD4_REPO / "src").exists():
 from atomworks.ml.conditions import C_CRD
 from rfproteina.conditions import C_CRDGRP
 from rfproteina.guidance.guidance_model import GuidanceModel
+from rfproteina.metrics.custom_metrics.direct_binder_se3_guidance import (
+    DirectSwitchBinderSE3Guidance,
+)
 from rfproteina.metrics.custom_metrics.se3_dock_refiner import (
     SE3DockRefiningGuidanceMetric,
     _kabsch_align,
@@ -301,8 +304,136 @@ def main() -> None:
         tmp_bt_eff.unlink(missing_ok=True)
         tmp_bt_bneff.unlink(missing_ok=True)
 
+    # --- Test 4: Pipeline v5 DirectSwitchBinderSE3Guidance (de novo t_init=0 AND partial diffusion t_init=0.62) ---
+    tmp_tg_v5 = Path("/tmp/test_fd_v5_target.pdb")
+    # Build synthetic 2-chain target: Chain A (20 res rigid) + Chain C (5 res free + 45 res rigid clash core)
+    tg_a_ca = np.linspace([32.0, 22.0, 0.0], [45.0, 25.0, 8.0], 20, dtype=np.float32)
+    tg_c_free = np.linspace([20.0, 12.0, 4.0], [24.0, 14.0, 4.0], 5, dtype=np.float32)
+    tg_c_core = np.linspace([16.0, 8.0, 0.0], [34.0, -4.0, 10.0], 45, dtype=np.float32) + rng.normal(0, 1.0, (45, 3)).astype(np.float32)
+    with tmp_tg_v5.open("w") as fh:
+        ai = 1
+        for ri, xyz in enumerate(tg_a_ca, 1):
+            fh.write(f"ATOM  {ai:5d}  CA  ALA A{ri:4d}    {xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}  1.00 20.00           C\n")
+            ai += 1
+        for ri, xyz in enumerate(np.concatenate([tg_c_free, tg_c_core], axis=0), 1):
+            fh.write(f"ATOM  {ai:5d}  CA  ALA C{ri:4d}    {xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}  1.00 20.00           C\n")
+            ai += 1
+
+    bn_new_ca = np.linspace(sw_ca[-1] + [2.0, 0.0, 0.0], tg_c_core[0] - [4.0, 0.0, 0.0], 90, dtype=np.float32) + rng.normal(0, 1.8, (90, 3)).astype(np.float32)
+    v5_all_ca = np.concatenate([tg_a_ca, tg_c_free, tg_c_core, sw_ca, bn_new_ca], axis=0)
+    n_v5 = len(v5_all_ca)
+    n_a, n_cf, n_cc, n_sw, n_bn = len(tg_a_ca), len(tg_c_free), len(tg_c_core), len(sw_ca), len(bn_new_ca)
+    sw_off = n_a + n_cf + n_cc
+
+    cids_v5 = torch.zeros((1, n_v5), dtype=torch.long)
+    cids_v5[0, n_a : sw_off] = 1
+    cids_v5[0, sw_off:] = 2
+    crdgrp_v5 = torch.full((1, n_v5, 37), -1, dtype=torch.long)
+    crdgrp_v5[0, :n_a, :4] = 0                      # Chain A rigid
+    crdgrp_v5[0, n_a + n_cf : sw_off, :4] = 0       # Chain C core rigid (first 5 res FREE!)
+    crdgrp_v5[0, sw_off : sw_off + n_sw - 1, :4] = 0  # Switch 1..N_sw-1 rigid (N_sw & B_new FREE!)
+
+    coords_v5 = torch.zeros((1, n_v5, 37, 3), dtype=torch.float32)
+    coords_v5[0, :, 1, :] = torch.tensor(v5_all_ca, dtype=torch.float32)
+    coords_v5[0, :, 0, :] = coords_v5[0, :, 1, :] + torch.tensor([1.0, 0.0, 0.0])
+    coords_v5[0, :, 2, :] = coords_v5[0, :, 1, :] + torch.tensor([0.0, 1.0, 0.0])
+    coords_v5[0, :, 3, :] = coords_v5[0, :, 1, :] + torch.tensor([0.0, 0.0, 1.0])
+    c_crd_v5 = torch.full((1, n_v5, 37, 3), float("nan"), dtype=torch.float32)
+    pin_m = crdgrp_v5[0, :, 0] == 0
+    c_crd_v5[0, pin_m, :4, :] = coords_v5[0, pin_m, :4, :]
+
+    batch_v5 = {
+        "padding_mask": torch.ones((1, n_v5), dtype=torch.bool),
+        "is_in_context_conditioning": torch.zeros((1, n_v5), dtype=torch.bool),
+        "chain_iid": cids_v5,
+        C_CRDGRP.full_name: crdgrp_v5,
+        "coords": coords_v5,
+        C_CRD.full_name: c_crd_v5,
+    }
+
+    v5_metric = DirectSwitchBinderSE3Guidance(
+        switch_x_pdb=str(sw_x),
+        switch_y_pdb=str(sw_y),
+        target_cif=str(tmp_tg_v5),
+        target_free_spec="C:1-5",
+        target_clash_spec="C:6-50",
+        se3_min_y_bbcb=0,
+        se3_cleft_min_A=2.0,
+        se3_x_tg_min_A=1.5,
+        se3_t_start=0.10,
+        se3_t_end=0.65,
+    )
+
+    # 4a. Differentiable compute(): strictly zero grad on target & Switch, active grad on B_new!
+    bb_ca_v5 = torch.tensor(v5_all_ca[None] / 10.0, dtype=torch.float32, requires_grad=True)
+    out_v5 = v5_metric.compute(bb_ca=bb_ca_v5, batch=batch_v5)
+    loss_v5 = (
+        0.045 * out_v5["mincut_loss"]
+        + 0.040 * out_v5["fiedler_loss"]
+        + 0.035 * out_v5["sw_face_burial_loss"]
+        + 0.025 * out_v5["cleft_loss"]
+    )
+    loss_v5.backward()
+    gv5 = bb_ca_v5.grad[0].norm(dim=-1)
+    assert torch.isfinite(bb_ca_v5.grad).all(), "v5 non-finite gradient!"
+    assert float(gv5[: sw_off + n_sw].max()) == 0.0, f"v5 leaked grad onto Target/Switch: {float(gv5[: sw_off + n_sw].max())}"
+    assert float(gv5[sw_off + n_sw :].max()) > 0.0, "v5 zero grad on de novo B_new!"
+
+    # 4b. De novo (t_init=0.0) & Partial Diffusion (t_init=0.62) SE(3) updates under inference_mode + bf16 autocast!
+    for mode_lbl, t0_val, t1_val, t_st, t_en in [
+        ("denovo", 0.0, 1.0, 0.10, 0.65),
+        ("partial_diff", 0.62, 1.0, 0.62, 0.85),
+    ]:
+        with torch.inference_mode(True):
+            m_run = DirectSwitchBinderSE3Guidance(
+                switch_x_pdb=str(sw_x),
+                switch_y_pdb=str(sw_y),
+                target_cif=str(tmp_tg_v5),
+                target_free_spec="C:1-5",
+                target_clash_spec="C:6-50",
+                se3_min_y_bbcb=0,
+                se3_cleft_min_A=2.0,
+                se3_x_tg_min_A=1.5,
+                se3_t_start=t_st,
+                se3_t_end=t_en,
+            )
+            b_cp = {**batch_v5, C_CRD.full_name: c_crd_v5.clone()}
+            torch.manual_seed(3)
+            x0_noise = torch.randn((1, n_v5, 3), dtype=torch.float32)
+            x_clean = torch.tensor(v5_all_ca[None] / 10.0, dtype=torch.float32)
+            x_run = {"bb_ca": (1.0 - t0_val) * x0_noise + t0_val * x_clean}
+            ts_run = {"bb_ca": torch.linspace(t0_val, t1_val, 16)}
+            with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+                x_run = m_run.pre_simulation(x=x_run, batch=b_cp, ts=ts_run)
+                assert m_run._sim_state[0]["active"], f"v5 {mode_lbl} failed to activate!"
+                # Verify exact x_0_sw recovery for partial diffusion!
+                if t0_val > 0.0:
+                    rec_err = float((m_run._sim_state[0]["x_0_sw"] - x0_noise[0, sw_off : sw_off + n_sw - 1]).abs().max().item())
+                    assert rec_err < 1e-4, f"v5 partial_diff x_0_sw recovery error too large: {rec_err}"
+                for step in range(15):
+                    x_run = m_run.post_step(
+                        x=x_run,
+                        x_1_pred={"bb_ca": x_clean},
+                        batch=b_cp,
+                        t={"bb_ca": ts_run["bb_ca"][step : step + 1]},
+                        ts=ts_run,
+                        step=step,
+                        nsteps=15,
+                    )
+            sw_i = coords_v5[0, sw_off : sw_off + n_sw - 1, 1, :]
+            sw_f = x_run["bb_ca"][0, sw_off : sw_off + n_sw - 1] * 10.0
+            Rf, tf = _kabsch_align(sw_i, sw_f)
+            irmsd = float(torch.sqrt(((sw_i @ Rf.T + tf - sw_f) ** 2).sum(-1).mean()).item())
+            assert irmsd < 1e-4, f"v5 {mode_lbl} internal Switch RMSD drifted: {irmsd}"
+            assert torch.isfinite(b_cp[C_CRD.full_name][0, sw_off : sw_off + n_sw - 1, :4, :]).all()
+            d_tr = float(torch.linalg.norm(m_run._sim_state[0]["cur_t"]).item())
+            d_rt = _rot_angle_deg(m_run._sim_state[0]["cur_R"])
+            assert d_tr > 0.05 and d_rt > 0.2, f"v5 {mode_lbl} did not glide smoothly: dTrans={d_tr}, dRot={d_rt}"
+            print(f"[TEST 4 ({mode_lbl}): v5 DirectSwitchBinderSE3Guidance] intRMSD={irmsd:.6f}A | dTrans={d_tr:.2f}A dRot={d_rt:.1f}deg")
+
+    tmp_tg_v5.unlink(missing_ok=True)
     tmp_bt.unlink(missing_ok=True)
-    print("[UNIT TEST] ALL PIPELINE v4 (BB+CB + fp32 SE3 + effector-clash flag) CHECKS PASSED 100%!")
+    print("[UNIT TEST] ALL PIPELINE v4 + v5 (FUSION & DIRECT DE NOVO BINDER SE3) CHECKS PASSED 100%!")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Portable structural evaluator for facilitated-dissociation fusion designs (Monomer-Host & Two-Chain)."""
+"""Portable structural evaluator for allosteric fusion designs (Monomer-Host & Two-Chain)."""
 from __future__ import annotations
 
 import csv
